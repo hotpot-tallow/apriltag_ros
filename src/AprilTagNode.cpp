@@ -1,5 +1,6 @@
 // ros
 #include "pose_estimation.hpp"
+#include <algorithm>
 #include <apriltag_msgs/msg/april_tag_detection.hpp>
 #include <apriltag_msgs/msg/april_tag_detection_array.hpp>
 #ifdef cv_bridge_HPP
@@ -14,6 +15,7 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <tf2_ros/transform_broadcaster.h>
+#include <vector>
 
 // apriltag
 #include "tag_functions.hpp"
@@ -63,10 +65,16 @@ public:
     ~AprilTagNode() override;
 
 private:
+    struct FamilyHandle
+    {
+        apriltag_family_t* family;
+        void (*destroy)(apriltag_family_t*);
+    };
+
     const OnSetParametersCallbackHandle::SharedPtr cb_parameter;
 
-    apriltag_family_t* tf;
     apriltag_detector_t* const td;
+    std::vector<FamilyHandle> tag_families;
 
     // parameter
     std::mutex mutex;
@@ -75,8 +83,6 @@ private:
     std::atomic<bool> profile;
     std::unordered_map<int, std::string> tag_frames;
     std::unordered_map<int, double> tag_sizes;
-
-    std::function<void(apriltag_family_t*)> tf_destructor;
 
     const image_transport::CameraSubscriber sub_cam;
     const rclcpp::Publisher<apriltag_msgs::msg::AprilTagDetectionArray>::SharedPtr pub_detections;
@@ -108,8 +114,41 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
     tf_broadcaster(this)
 {
     // read-only parameters
-    const std::string tag_family = declare_parameter("family", "36h11", descr("tag family", true));
+    // Keep the original single-family parameter for backwards compatibility.
+    // When "families" is non-empty it takes precedence and all listed families
+    // are registered in the same low-level detector.
+    const std::string tag_family = declare_parameter("family", "36h11", descr("single tag family (legacy fallback)", true));
+    auto family_names = declare_parameter("families", std::vector<std::string>{}, descr("tag families registered in one detector", true));
+    auto family_bits_corrected = declare_parameter("family_bits_corrected", std::vector<int64_t>{}, descr("corrected bits used to build each family lookup table", true));
+    auto family_max_codes = declare_parameter("family_max_codes", std::vector<int64_t>{}, descr("maximum codes loaded per family; 0 keeps the complete family", true));
     tag_edge_size = declare_parameter("size", 1.0, descr("default tag size", true));
+
+    if(family_names.empty()) {
+        family_names.push_back(tag_family);
+    }
+    if(family_bits_corrected.empty()) {
+        family_bits_corrected.assign(family_names.size(), 2);
+    }
+    if(family_max_codes.empty()) {
+        family_max_codes.assign(family_names.size(), 0);
+    }
+    if(family_names.size() != family_bits_corrected.size() ||
+       family_names.size() != family_max_codes.size()) {
+        throw std::runtime_error(
+            "Parameters 'families', 'family_bits_corrected' and 'family_max_codes' must have the same length.");
+    }
+
+    for(size_t i = 0; i < family_names.size(); i++) {
+        if(!tag_fun.count(family_names[i])) {
+            throw std::runtime_error("Unsupported tag family: " + family_names[i]);
+        }
+        if(family_bits_corrected[i] < 0 || family_bits_corrected[i] > 2) {
+            throw std::runtime_error("family_bits_corrected values must be between 0 and 2.");
+        }
+        if(family_max_codes[i] < 0) {
+            throw std::runtime_error("family_max_codes values must be non-negative.");
+        }
+    }
 
     // get tag names, IDs and sizes
     const auto ids = declare_parameter("tag.ids", std::vector<int64_t>{}, descr("tag ids", true));
@@ -158,20 +197,34 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
         for(size_t i = 0; i < ids.size(); i++) { tag_sizes[ids[i]] = sizes[i]; }
     }
 
-    if(tag_fun.count(tag_family)) {
-        tf = tag_fun.at(tag_family).first();
-        tf_destructor = tag_fun.at(tag_family).second;
-        apriltag_detector_add_family(td, tf);
-    }
-    else {
-        throw std::runtime_error("Unsupported tag family: " + tag_family);
+    for(size_t i = 0; i < family_names.size(); i++) {
+        const auto& functions = tag_fun.at(family_names[i]);
+        apriltag_family_t* family = functions.first();
+        const uint32_t available_codes = family->ncodes;
+
+        if(family_max_codes[i] > 0) {
+            family->ncodes = std::min<uint32_t>(
+                available_codes,
+                static_cast<uint32_t>(family_max_codes[i]));
+        }
+
+        apriltag_detector_add_family_bits(
+            td, family, static_cast<int>(family_bits_corrected[i]));
+        tag_families.push_back({family, functions.second});
+
+        RCLCPP_INFO(
+            get_logger(), "Loaded tag family %s (%u/%u codes, %ld corrected bits).",
+            family->name, family->ncodes, available_codes,
+            static_cast<long>(family_bits_corrected[i]));
     }
 }
 
 AprilTagNode::~AprilTagNode()
 {
     apriltag_detector_destroy(td);
-    tf_destructor(tf);
+    for(auto& handle : tag_families) {
+        handle.destroy(handle.family);
+    }
 }
 
 void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_img,
