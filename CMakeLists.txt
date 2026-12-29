@@ -146,6 +146,27 @@ if(BUILD_TESTING)
   # a copyright and license is added to all source files
   set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_tag_registry test/test_tag_registry.cpp)
+  target_include_directories(test_tag_registry PRIVATE src)
+
+  find_package(tf2_msgs REQUIRED)
+  ament_add_gtest(test_april_tag_node test/test_april_tag_node.cpp)
+  target_include_directories(test_april_tag_node PRIVATE src)
+  target_link_libraries(test_april_tag_node
+    apriltag::apriltag
+    tags
+    pose_estimation
+    ${apriltag_msgs_TARGETS}
+    ${sensor_msgs_TARGETS}
+    ${tf2_msgs_TARGETS}
+    cv_bridge::cv_bridge
+    image_transport::image_transport
+    rclcpp::rclcpp
+    rclcpp_components::component
+    tf2_ros::tf2_ros
+  )
 endif()
 
 ament_package()

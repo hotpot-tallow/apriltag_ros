@@ -1,6 +1,9 @@
 // ros
 #include "pose_estimation.hpp"
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <string>
 #include <apriltag_msgs/msg/april_tag_detection.hpp>
 #include <apriltag_msgs/msg/april_tag_detection_array.hpp>
 #ifdef cv_bridge_HPP
@@ -19,6 +22,7 @@
 
 // apriltag
 #include "tag_functions.hpp"
+#include "tag_registry.hpp"
 #include <apriltag.h>
 
 
@@ -80,9 +84,9 @@ private:
     std::mutex mutex;
     double tag_edge_size;
     std::atomic<int> max_hamming;
+    std::atomic<double> min_decision_margin;
     std::atomic<bool> profile;
-    std::unordered_map<int, std::string> tag_frames;
-    std::unordered_map<int, double> tag_sizes;
+    TagRegistry tag_registry;
 
     const image_transport::CameraSubscriber sub_cam;
     const rclcpp::Publisher<apriltag_msgs::msg::AprilTagDetectionArray>::SharedPtr pub_detections;
@@ -123,6 +127,10 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
     auto family_max_codes = declare_parameter("family_max_codes", std::vector<int64_t>{}, descr("maximum codes loaded per family; 0 keeps the complete family", true));
     tag_edge_size = declare_parameter("size", 1.0, descr("default tag size", true));
 
+    if(!std::isfinite(tag_edge_size) || !(tag_edge_size > 0.0)) {
+        throw std::runtime_error("The default tag size must be positive and finite.");
+    }
+
     if(family_names.empty()) {
         family_names.push_back(tag_family);
     }
@@ -152,8 +160,9 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
 
     // get tag names, IDs and sizes
     const auto ids = declare_parameter("tag.ids", std::vector<int64_t>{}, descr("tag ids", true));
-    const auto frames = declare_parameter("tag.frames", std::vector<std::string>{}, descr("tag frame names per id", true));
+    const auto frames = declare_parameter("tag.frames", std::vector<std::string>{}, descr("tag frame names per id; empty publishes every decoded tag under its generic name", true));
     const auto sizes = declare_parameter("tag.sizes", std::vector<double>{}, descr("tag sizes per id", true));
+    const auto tag_id_families = declare_parameter("tag.families", std::vector<std::string>{}, descr("tag family per id; empty matches an id in every loaded family", true));
 
     // get method for estimating tag pose
     const std::string& pose_estimation_method =
@@ -180,23 +189,15 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
     declare_parameter("detector.debug", td->debug, descr("write additional debugging images to working directory"));
 
     declare_parameter("max_hamming", 0, descr("reject detections with more corrected bits than allowed"));
+    declare_parameter("min_decision_margin", 0.0, descr("reject detections with a lower decision margin; 0 keeps all"));
     declare_parameter("profile", false, descr("print profiling information to stdout"));
 
-    if(!frames.empty()) {
-        if(ids.size() != frames.size()) {
-            throw std::runtime_error("Number of tag ids (" + std::to_string(ids.size()) + ") and frames (" + std::to_string(frames.size()) + ") mismatch!");
-        }
-        for(size_t i = 0; i < ids.size(); i++) { tag_frames[ids[i]] = frames[i]; }
+    tag_registry = TagRegistry(ids, frames, sizes, tag_id_families, family_names);
+    if(tag_id_families.empty() && family_names.size() > 1 && !ids.empty()) {
+        RCLCPP_WARN(get_logger(), "Several tag families are loaded without 'tag.families': equal ids of different families share one frame and size.");
     }
 
-    if(!sizes.empty()) {
-        // use tag specific size
-        if(ids.size() != sizes.size()) {
-            throw std::runtime_error("Number of tag ids (" + std::to_string(ids.size()) + ") and sizes (" + std::to_string(sizes.size()) + ") mismatch!");
-        }
-        for(size_t i = 0; i < ids.size(); i++) { tag_sizes[ids[i]] = sizes[i]; }
-    }
-
+    std::map<std::string, uint32_t> decoded_codes;
     for(size_t i = 0; i < family_names.size(); i++) {
         const auto& functions = tag_fun.at(family_names[i]);
         apriltag_family_t* family = functions.first();
@@ -216,7 +217,9 @@ AprilTagNode::AprilTagNode(const rclcpp::NodeOptions& options)
             get_logger(), "Loaded tag family %s (%u/%u codes, %ld corrected bits).",
             family->name, family->ncodes, available_codes,
             static_cast<long>(family_bits_corrected[i]));
+        decoded_codes[family_names[i]] = family->ncodes;
     }
+    tag_registry.check_codes(decoded_codes);
 }
 
 AprilTagNode::~AprilTagNode()
@@ -268,15 +271,17 @@ void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_i
                      i, det->family->nbits, det->family->h, det->id,
                      det->hamming, det->decision_margin);
 
-        // ignore untracked tags
-        if(!tag_frames.empty() && !tag_frames.count(det->id)) { continue; }
+        const std::string family(det->family->name);
 
-        // reject detections with more corrected bits than allowed
-        if(det->hamming > max_hamming) { continue; }
+        // ignore untracked tags
+        if(!tag_registry.tracked(family, det->id)) { continue; }
+
+        // reject detections with more corrected bits than allowed or with a low decision margin
+        if(!accept_detection(det->hamming, det->decision_margin, max_hamming, min_decision_margin)) { continue; }
 
         // detection
         apriltag_msgs::msg::AprilTagDetection msg_detection;
-        msg_detection.family = std::string(det->family->name);
+        msg_detection.family = family;
         msg_detection.id = det->id;
         msg_detection.hamming = det->hamming;
         msg_detection.decision_margin = det->decision_margin;
@@ -291,8 +296,8 @@ void AprilTagNode::onCamera(const sensor_msgs::msg::Image::ConstSharedPtr& msg_i
             geometry_msgs::msg::TransformStamped tf;
             tf.header = msg_img->header;
             // set child frame name by generic tag name or configured tag name
-            tf.child_frame_id = tag_frames.count(det->id) ? tag_frames.at(det->id) : std::string(det->family->name) + ":" + std::to_string(det->id);
-            const double size = tag_sizes.count(det->id) ? tag_sizes.at(det->id) : tag_edge_size;
+            tf.child_frame_id = tag_registry.frame(family, det->id);
+            const double size = tag_registry.size(family, det->id, tag_edge_size);
             tf.transform = estimate_pose(det, intrinsics, size);
             tfs.push_back(tf);
         }
@@ -311,6 +316,16 @@ AprilTagNode::onParameter(const std::vector<rclcpp::Parameter>& parameters)
 {
     rcl_interfaces::msg::SetParametersResult result;
 
+    // Also reached by the declaration, so a bad start value stops the node.
+    for(const rclcpp::Parameter& parameter : parameters) {
+        if(parameter.get_name() == "min_decision_margin" && parameter.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE &&
+           !std::isfinite(parameter.as_double())) {
+            result.successful = false;
+            result.reason = "min_decision_margin must be finite";
+            return result;
+        }
+    }
+
     mutex.lock();
 
     for(const rclcpp::Parameter& parameter : parameters) {
@@ -323,6 +338,7 @@ AprilTagNode::onParameter(const std::vector<rclcpp::Parameter>& parameters)
         IF("detector.sharpening", td->decode_sharpening)
         IF("detector.debug", td->debug)
         IF("max_hamming", max_hamming)
+        IF("min_decision_margin", min_decision_margin)
         IF("profile", profile)
     }
 
